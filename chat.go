@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,6 +131,7 @@ func (s *chatSession) runOnce(text string) {
 		return
 	}
 	var waitErr error
+	var reading atomic.Bool
 	exited, readAll, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		waitErr = cmd.Wait()
@@ -141,16 +143,30 @@ func (s *chatSession) runOnce(text string) {
 		case <-ctx.Done():
 			stopTree(cmd.Process, stopGrace)
 		case <-exited:
-			select {
-			case <-readAll:
-			case <-time.After(stopGrace):
+			// Ждем конца вывода. Срок идет, только пока читать нечего: если медленно уходит на сервер
+			// уже прочитанное, закрывать рано, иначе пропадет последний ответ.
+			const tick = 50 * time.Millisecond
+			for idle := time.Duration(0); idle < stopGrace; idle += tick {
+				select {
+				case <-readAll:
+					idle = stopGrace
+				case <-ctx.Done():
+					stopTree(cmd.Process, stopGrace)
+					idle = stopGrace
+				case <-time.After(tick):
+					if !reading.Load() {
+						idle = 0
+					}
+				}
 			}
 		}
 		_ = stdout.Close() // вывод мог остаться открытым у фоновой команды, запущенной claude
 	}()
 	r := bufio.NewReaderSize(stdout, 64<<10)
 	for {
+		reading.Store(true)
 		line, err := readLine(r, maxEvent)
+		reading.Store(false)
 		if err != nil {
 			break
 		}

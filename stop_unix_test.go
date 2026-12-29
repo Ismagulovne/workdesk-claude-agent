@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -287,5 +288,38 @@ printf '{"type":"result","session_id":"%s"}\n' "$(cat)"
 `, "--version")
 	if ev := c.next(t, "event")["event"].(map[string]any); ev["session_id"] != "--version" {
 		t.Fatalf("событие: %v", ev)
+	}
+}
+
+// Связь подвисла дольше stopGrace, а claude уже вышел: ответ и запрос разрешения не теряются.
+func TestSlowSendKeepsLastEvents(t *testing.T) {
+	old := claudeBin
+	t.Cleanup(func() { claudeBin = old })
+	claudeBin = script(t, t.TempDir(), `echo '{"type":"system","session_id":"x"}'
+sleep 0.3
+echo '{"type":"result","session_id":"x","permission_denials":[{"tool_name":"Bash","tool_use_id":"a"}]}'
+`)
+	c := &collector{ch: make(chan map[string]any, 100)}
+	var first sync.Once
+	s := newChatSession("s", t.TempDir(), "default", "", func(m map[string]any) {
+		first.Do(func() { time.Sleep(stopGrace + 2*time.Second) })
+		c.send(m)
+	})
+	defer s.Close()
+	s.Input("привет")
+	c.next(t, "ask")
+}
+
+// claude вышел, а его фоновая команда держит вывод: остановка в этот момент завершает и ее.
+func TestCloseStopsChildAfterClaudeExit(t *testing.T) {
+	pids := filepath.Join(t.TempDir(), "pids")
+	c, s := runChat(t, "sleep 300 2>/dev/null & echo $! > "+pids+"\n"+`echo '{"type":"result","session_id":"x"}'
+`, "раз")
+	c.next(t, "event")
+	time.Sleep(500 * time.Millisecond)
+	s.Close()
+	if left := alive(readPids(pids)); len(left) > 0 {
+		_ = syscall.Kill(left[0], syscall.SIGKILL)
+		t.Fatalf("живы %v", left)
 	}
 }
