@@ -21,7 +21,18 @@ func TestMain(m *testing.M) {
 		fakeClaude(os.Args[1:])
 		os.Exit(0)
 	}
+	if os.Getenv("RUN_MAIN") == "1" {
+		secrets = nil // настоящую связку ключей тесты не трогают
+		main()
+		os.Exit(0)
+	}
 	switch os.Getenv("FAKE_WORKDESK") {
+	case "getid":
+		if len(os.Args) == 2 && os.Args[1] == "--get-id" {
+			fmt.Println("starting...")
+			fmt.Println("123456789")
+		}
+		os.Exit(0)
 	case "mcp":
 		// посторонний вывод до ответа не должен мешать
 		fmt.Println("starting...")
@@ -118,8 +129,11 @@ func TestChatResumeAndPermissions(t *testing.T) {
 	if got := resultText(t, c); got != "ok: привет | allowed=" {
 		t.Fatalf("первый ответ: %q", got)
 	}
-	if s.sessionID != "sess-1" {
-		t.Fatalf("session_id не запомнен: %q", s.sessionID)
+	s.mu.Lock()
+	id := s.sessionID
+	s.mu.Unlock()
+	if id != "sess-1" {
+		t.Fatalf("session_id не запомнен: %q", id)
 	}
 
 	s.Input("удали tmp.txt")

@@ -1,22 +1,28 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"time"
 )
 
 const defaultServer = "https://workdesk.kz"
 
 type Config struct {
 	Server   string `json:"server"`
-	Token    string `json:"token"`
+	Token    string `json:"token,omitempty"`
+	Keychain bool   `json:"token_in_keychain,omitempty"` // токен в связке ключей, а не в этом файле
 	Username string `json:"username"`
 	Device   string `json:"device"`
 	Cwd      string `json:"cwd"`
+	Claude   string `json:"claude,omitempty"` // где был claude при входе: для автозапуска без PATH
 }
 
 func configPath() (string, error) {
@@ -46,10 +52,28 @@ func loadConfig() (*Config, error) {
 	if c.Server == "" {
 		c.Server = defaultServer
 	}
+	if secrets != nil && c.Token != "" { // файл прежней версии: переносим токен из открытого вида
+		if err := saveConfig(c); err != nil {
+			log.Printf("токен остался в файле настроек: %v", err)
+		}
+	}
 	return c, nil
 }
 
-// saveConfig пишет файл только для владельца: в нем токен WorkDesk.
+// loadToken достает токен из связки ключей, если он там.
+func (c *Config) loadToken() error {
+	if c.Token != "" || !c.Keychain || secrets == nil {
+		return nil
+	}
+	t, err := secrets.Load()
+	if err != nil {
+		return err
+	}
+	c.Token = t
+	return nil
+}
+
+// saveConfig пишет файл только для владельца. Токен — в системное хранилище, если оно есть, иначе в этот же файл.
 func saveConfig(c *Config) error {
 	p, err := configPath()
 	if err != nil {
@@ -58,8 +82,33 @@ func saveConfig(c *Config) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(c, "", "  ")
-	return os.WriteFile(p, b, 0o600)
+	f := *c
+	if secrets != nil {
+		if c.Token != "" {
+			err = secrets.Save(c.Token)
+		} else {
+			err = secrets.Delete()
+		}
+		if err != nil {
+			return err
+		}
+		f.Token, f.Keychain = "", c.Token != ""
+	}
+	b, _ := json.MarshalIndent(f, "", "  ")
+	// через временный файл: сбой на полпути не портит настройки, а права 0600 не зависят от старого файла
+	tmp, err := os.CreateTemp(filepath.Dir(p), "claude-agent-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(b)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), p)
 }
 
 var idLine = regexp.MustCompile(`(?m)^\s*id\s*=\s*['"]?([0-9]{6,12})['"]?\s*$`)
@@ -81,10 +130,13 @@ func workdeskConfigFiles() []string {
 			filepath.Join(sys, `ServiceProfiles\LocalService\AppData\Roaming\WorkDesk\config\WorkDesk.toml`),
 			filepath.Join(sys, `System32\config\systemprofile\AppData\Roaming\WorkDesk\config\WorkDesk.toml`))
 	case "darwin":
-		return []string{
-			filepath.Join(home, "Library", "Preferences", "com.carriez.WorkDesk", "WorkDesk.toml"),
-			"/var/root/Library/Preferences/com.carriez.WorkDesk/WorkDesk.toml",
+		files := []string{}
+		for _, h := range []string{home, "/var/root"} {
+			for _, app := range []string{"kz.workdesk.WorkDesk", "com.carriez.WorkDesk"} { // с 1.5.4 и раньше
+				files = append(files, filepath.Join(h, "Library", "Preferences", app, "WorkDesk.toml"))
+			}
 		}
+		return files
 	default:
 		return []string{
 			filepath.Join(home, ".config", "WorkDesk", "WorkDesk.toml"),
@@ -103,6 +155,31 @@ func detectDeviceID() string {
 		if m := idLine.FindSubmatch(b); m != nil {
 			return string(m[1])
 		}
+	}
+	return clientDeviceID(workdeskIDClient)
+}
+
+// workdeskIDClient — клиент, у которого можно спросить ID: в файле он теперь зашифрован (enc_id).
+// Только macOS: на других системах не проверяли. RustDesk.app не спрашиваем: у обычного RustDesk свой ID.
+var workdeskIDClient = map[string]string{"darwin": "/Applications/WorkDesk.app/Contents/MacOS/WorkDesk"}[runtime.GOOS]
+
+var idOnly = regexp.MustCompile(`(?m)^\s*([0-9]{6,12})\s*$`)
+
+func clientDeviceID(bin string) string {
+	if bin == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--get-id")
+	cmd.WaitDelay = time.Second
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	if m := idOnly.FindSubmatch(out); m != nil {
+		return string(m[1])
 	}
 	return ""
 }

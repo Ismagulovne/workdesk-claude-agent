@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // claudeBin — путь к CLI Claude Code; в тестах подменяется.
@@ -28,7 +30,12 @@ type chatSession struct {
 	cancel    context.CancelFunc
 	running   bool
 	queue     []string
+	closed    bool
+	loops     sync.WaitGroup
 }
+
+// stopGrace — сколько ждать, пока claude сам завершится и остановит свои команды.
+const stopGrace = 3 * time.Second
 
 func newChatSession(sid, cwd, permission, resume string, send func(map[string]any)) *chatSession {
 	return &chatSession{sid: sid, cwd: cwd, permission: permission, sessionID: resume, send: send,
@@ -55,17 +62,23 @@ func (s *chatSession) args(text string) []string {
 // Input ставит сообщение в очередь: одновременно идет один запуск claude на сеанс.
 func (s *chatSession) Input(text string) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	if s.running {
 		s.queue = append(s.queue, text)
 		s.mu.Unlock()
 		return
 	}
 	s.running = true
+	s.loops.Add(1)
 	s.mu.Unlock()
 	go s.loop(text)
 }
 
 func (s *chatSession) loop(text string) {
+	defer s.loops.Done()
 	for {
 		s.runOnce(text)
 		s.mu.Lock()
@@ -83,14 +96,21 @@ func (s *chatSession) loop(text string) {
 func (s *chatSession) runOnce(text string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		cancel()
+		return
+	}
 	args := s.args(text)
 	s.cancel = cancel
 	s.mu.Unlock()
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, claudeBin, args...)
+	cmd := exec.Command(claudeBin, args...)
 	cmd.Dir = s.cwd
+	cmd.WaitDelay = stopGrace // фоновая команда, держащая stderr, не должна подвесить сеанс
 	hideWindow(cmd)
+	ownGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		s.fail(err)
@@ -102,6 +122,17 @@ func (s *chatSession) runOnce(text string) {
 		s.fail(fmt.Errorf("не удалось запустить Claude Code (%s): %w", claudeBin, err))
 		return
 	}
+	exited := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+			stopTree(cmd.Process, stopGrace)
+			_ = stdout.Close() // вывод мог унаследовать процесс вне группы
+		case <-exited:
+		}
+	}()
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	for sc.Scan() {
@@ -113,6 +144,11 @@ func (s *chatSession) runOnce(text string) {
 		s.observe(ev)
 	}
 	err = cmd.Wait()
+	close(exited)
+	<-stopped
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
 	if ctx.Err() != nil {
 		s.send(map[string]any{"t": "event", "sid": s.sid, "event": map[string]any{"type": "workdesk", "subtype": "interrupted"}})
 		return
@@ -180,7 +216,14 @@ func (s *chatSession) Interrupt() {
 	s.mu.Unlock()
 }
 
-func (s *chatSession) Close() { s.Interrupt() }
+// Close останавливает claude и ждет, пока он и его команды завершатся.
+func (s *chatSession) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.Interrupt()
+	s.loops.Wait()
+}
 
 func (s *chatSession) fail(err error) {
 	s.send(map[string]any{"t": "event", "sid": s.sid, "event": map[string]any{"type": "workdesk", "subtype": "error", "message": err.Error()}})

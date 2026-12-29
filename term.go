@@ -14,6 +14,7 @@ type termSession struct {
 	p    pty.Pty
 	cmd  *pty.Cmd
 	once sync.Once
+	done chan struct{} // claude завершился сам или остановлен
 }
 
 func startTerm(sid, cwd string, cols, rows int, send func(map[string]any)) (*termSession, error) {
@@ -32,7 +33,7 @@ func startTerm(sid, cwd string, cols, rows int, send func(map[string]any)) (*ter
 		p.Close()
 		return nil, err
 	}
-	t := &termSession{sid: sid, p: p, cmd: cmd}
+	t := &termSession{sid: sid, p: p, cmd: cmd, done: make(chan struct{})}
 	go func() {
 		buf := make([]byte, 32<<10)
 		for {
@@ -53,6 +54,7 @@ func startTerm(sid, cwd string, cols, rows int, send func(map[string]any)) (*ter
 				code = cmd.ProcessState.ExitCode()
 			}
 		}
+		close(t.done)
 		t.Close()
 		send(map[string]any{"t": "exit", "sid": sid, "code": code})
 	}()
@@ -70,8 +72,10 @@ func (t *termSession) Resize(cols, rows int) { _ = t.p.Resize(cols, rows) }
 
 func (t *termSession) Close() {
 	t.once.Do(func() {
-		if t.cmd.Process != nil {
-			_ = t.cmd.Process.Kill()
+		select {
+		case <-t.done: // вышел сам; его фоновым командам хватит закрытия терминала
+		default:
+			stopTree(t.cmd.Process, stopGrace)
 		}
 		_ = t.p.Close()
 	})

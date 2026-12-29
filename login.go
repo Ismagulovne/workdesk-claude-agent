@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -84,6 +85,9 @@ func cmdLogin(cfg *Config, server, device string) error {
 		return err
 	}
 	cfg.Token, cfg.Username, cfg.Device = token, user, device
+	if filepath.IsAbs(claudeBin) {
+		cfg.Claude = claudeBin
+	}
 	if err := saveConfig(cfg); err != nil {
 		return err
 	}

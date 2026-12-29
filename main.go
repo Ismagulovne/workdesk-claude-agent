@@ -12,12 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -55,7 +55,12 @@ func main() {
 	wd := fs.String("workdesk", "", "доступ Claude к другим устройствам через WorkDesk --mcp: auto — найти установленный WorkDesk, или путь к нему; по умолчанию выключено")
 	_ = fs.Parse(os.Args[2:])
 	if *claude != "" {
-		claudeBin = *claude
+		if p, err := filepath.Abs(*claude); err == nil && strings.ContainsAny(*claude, `/\`) {
+			*claude = p // claude запускается в папке сеанса: относительный путь там не найдется
+		}
+		useClaude(*claude)
+	} else if p := findClaude(cfg.Claude, claudeDirs()); p != "" {
+		useClaude(p)
 	}
 	switch *wd {
 	case "", "off":
@@ -89,6 +94,9 @@ func main() {
 		fmt.Printf("Сервер: %s\nУчетная запись: %s\nID WorkDesk: %s\nClaude Code: %s (вход: %v)\nWorkDesk для Claude (--mcp): %s\n",
 			cfg.Server, orDash(cfg.Username), orDash(cfg.Device), orDash(v), logged, orDash(workdeskBin))
 	case "run":
+		if err := cfg.loadToken(); err != nil {
+			log.Fatal(err)
+		}
 		if cfg.Token == "" {
 			log.Fatal("сначала выполните: workdesk-claude login")
 		}
@@ -98,9 +106,16 @@ func main() {
 		if cfg.Cwd == "" {
 			cfg.Cwd, _ = os.UserHomeDir()
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		// SIGTERM присылают launchd и systemd, SIGHUP — закрытие окна терминала
+		sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
+		if !signal.Ignored(syscall.SIGHUP) { // запуск через nohup
+			sigs = append(sigs, syscall.SIGHUP)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 		defer stop()
-		runForever(ctx, cfg)
+		if err := runForever(ctx, cfg); err != nil {
+			log.Fatal(err)
+		}
 	default:
 		usage()
 		os.Exit(2)
@@ -112,23 +127,6 @@ func orDash(s string) string {
 		return "—"
 	}
 	return s
-}
-
-// claudeInfo: версия CLI и признак входа (файл учетных данных; на macOS они в связке ключей — считаем, что вход есть).
-func claudeInfo() (string, bool) {
-	cmd := exec.Command(claudeBin, "--version")
-	hideWindow(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		return "", false
-	}
-	v := strings.TrimSpace(string(out))
-	if runtime.GOOS == "darwin" || os.Getenv("ANTHROPIC_API_KEY") != "" {
-		return v, true
-	}
-	home, _ := os.UserHomeDir()
-	_, err = os.Stat(filepath.Join(home, ".claude", ".credentials.json"))
-	return v, err == nil
 }
 
 func wsURL(cfg *Config) (string, error) {
@@ -149,18 +147,22 @@ func wsURL(cfg *Config) (string, error) {
 	return u.String(), nil
 }
 
-var errUnauthorized = errors.New("токен недействителен")
+var (
+	errUnauthorized = errors.New("сервер отклонил токен: выполните workdesk-claude login заново")
+	errReplaced     = errors.New("этот компьютер подключился к серверу из другого окна агента; это окно завершает работу")
+)
 
-func runForever(ctx context.Context, cfg *Config) {
+// runForever переподключается, пока его не остановят (nil) или пока сервер не откажет окончательно (ошибка).
+func runForever(ctx context.Context, cfg *Config) error {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
 		err := runOnce(ctx, cfg)
-		if errors.Is(err, errUnauthorized) {
-			log.Fatal("сервер отклонил токен: выполните workdesk-claude login заново")
+		if errors.Is(err, errUnauthorized) || errors.Is(err, errReplaced) {
+			return err
 		}
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		if time.Since(start) > time.Minute {
 			backoff = time.Second
@@ -168,13 +170,14 @@ func runForever(ctx context.Context, cfg *Config) {
 		log.Printf("соединение потеряно (%v), повтор через %s", err, backoff)
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-time.After(backoff):
 		}
 		if backoff < time.Minute {
 			backoff *= 2
 		}
 	}
+	return nil
 }
 
 type session interface{ Close() }
@@ -212,18 +215,28 @@ func runOnce(ctx context.Context, cfg *Config) error {
 		"agent_version": version, "claude_version": v, "claude_logged_in": logged, "cwd": cfg.Cwd})
 	log.Printf("подключен к %s как %s (ID %s), Claude Code: %s, WorkDesk --mcp: %s", cfg.Server, cfg.Username, cfg.Device, orDash(v), orDash(workdeskBin))
 
+	// Close ждет завершения claude, поэтому идет в стороне от чтения; выходим, только когда закрыты все сеансы.
 	sessions := map[string]session{}
+	var closing sync.WaitGroup
+	closeSession := func(s session) {
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			s.Close()
+		}()
+	}
 	defer func() {
 		for _, s := range sessions {
-			s.Close()
+			closeSession(s)
 		}
+		closing.Wait()
 	}()
 
 	for {
 		_, data, err := c.Read(ctx)
 		if err != nil {
 			if websocket.CloseStatus(err) == 4001 {
-				log.Fatal("этот компьютер подключился к серверу из другого окна агента; это окно завершает работу")
+				return errReplaced
 			}
 			return err
 		}
@@ -250,7 +263,8 @@ func runOnce(ctx context.Context, cfg *Config) error {
 		switch m.T {
 		case "open":
 			if old := sessions[m.Sid]; old != nil {
-				old.Close()
+				closeSession(old)
+				delete(sessions, m.Sid)
 			}
 			if m.Mode == "term" {
 				t, err := startTerm(m.Sid, dir, m.Cols, m.Rows, send)
@@ -286,7 +300,7 @@ func runOnce(ctx context.Context, cfg *Config) error {
 			}
 		case "close":
 			if s := sessions[m.Sid]; s != nil {
-				s.Close()
+				closeSession(s)
 				delete(sessions, m.Sid)
 				log.Printf("сеанс %s закрыт", m.Sid)
 			}
