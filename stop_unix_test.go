@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -207,5 +208,84 @@ func TestSignalsStopAgentAndClaude(t *testing.T) {
 				t.Fatalf("код завершения: %v\n%s", err, out.String())
 			}
 		})
+	}
+}
+
+// Терминальная программа не читает ввод: агент все равно должен принимать команды и завершаться.
+func TestFullTerminalInputDoesNotBlock(t *testing.T) {
+	dir := t.TempDir()
+	old := claudeBin
+	t.Cleanup(func() { claudeBin = old })
+	claudeBin = script(t, dir, "stty raw -echo; echo готов; exec sleep 300\n")
+	c := &collector{ch: make(chan map[string]any, 100)}
+	s, err := startTerm("s", dir, 80, 24, c.send)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.next(t, "out")
+	pid := s.cmd.Process.Pid
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chunk := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 4096)))
+		for i := 0; i < 1000; i++ {
+			s.In(chunk)
+		}
+		s.Close()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatal("ввод в терминал заблокировал агент")
+	}
+	if left := alive([]int{pid}); len(left) > 0 {
+		t.Fatalf("жив %v", left)
+	}
+}
+
+func runChat(t *testing.T, body, text string) (*collector, *chatSession) {
+	t.Helper()
+	old := claudeBin
+	claudeBin = script(t, t.TempDir(), body)
+	c := &collector{ch: make(chan map[string]any, 100)}
+	s := newChatSession("s", t.TempDir(), "default", "", c.send)
+	t.Cleanup(func() { s.Close(); claudeBin = old })
+	s.Input(text)
+	return c, s
+}
+
+// Строка больше предела пропускается, а разговор идет дальше.
+func TestHugeLineIsSkipped(t *testing.T) {
+	c, _ := runChat(t, `head -c 9000000 /dev/zero | tr '\0' x
+echo
+echo '{"type":"result","session_id":"после"}'
+`, "привет")
+	if ev := c.next(t, "event")["event"].(map[string]any); ev["session_id"] != "после" {
+		t.Fatalf("событие: %v", ev)
+	}
+}
+
+// Фоновая команда унаследовала stdout: сеанс не должен ждать ее завершения.
+func TestBackgroundChildDoesNotHoldChat(t *testing.T) {
+	c, s := runChat(t, `sleep 25 &
+echo '{"type":"result","session_id":"x"}'
+`, "раз")
+	c.next(t, "event")
+	s.Input("два")
+	start := time.Now()
+	c.next(t, "event")
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("второе сообщение ждало %s", d)
+	}
+}
+
+// Сообщение «--version» — текст, а не параметр claude.
+func TestTextIsNotAnOption(t *testing.T) {
+	c, _ := runChat(t, `case "$*" in *--version*) echo '{"type":"result","session_id":"параметр"}'; exit;; esac
+printf '{"type":"result","session_id":"%s"}\n' "$(cat)"
+`, "--version")
+	if ev := c.next(t, "event")["event"].(map[string]any); ev["session_id"] != "--version" {
+		t.Fatalf("событие: %v", ev)
 	}
 }

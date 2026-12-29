@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -42,8 +43,9 @@ func newChatSession(sid, cwd, permission, resume string, send func(map[string]an
 		allowed: map[string]bool{}, asks: map[string]string{}}
 }
 
-func (s *chatSession) args(text string) []string {
-	a := []string{"-p", text, "--output-format", "stream-json", "--verbose", "--permission-mode", s.permission}
+// args не содержит текст сообщения: он идет в stdin, иначе «- исправь» или «--version» claude принял бы за параметр.
+func (s *chatSession) args() []string {
+	a := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", s.permission}
 	if s.sessionID != "" {
 		a = append(a, "--resume", s.sessionID)
 	}
@@ -101,51 +103,68 @@ func (s *chatSession) runOnce(text string) {
 		cancel()
 		return
 	}
-	args := s.args(text)
+	args := s.args()
 	s.cancel = cancel
 	s.mu.Unlock()
 	defer cancel()
 
 	cmd := exec.Command(claudeBin, args...)
 	cmd.Dir = s.cwd
-	cmd.WaitDelay = stopGrace // фоновая команда, держащая stderr, не должна подвесить сеанс
+	cmd.WaitDelay = stopGrace // фоновая команда, держащая stderr, не должна подвесить Wait
 	hideWindow(cmd)
 	ownGroup(cmd)
-	stdout, err := cmd.StdoutPipe()
+	cmd.Stdin = strings.NewReader(text)
+	stdout, pw, err := os.Pipe()
 	if err != nil {
 		s.fail(err)
 		return
 	}
+	cmd.Stdout = pw
 	var stderr strings.Builder
 	cmd.Stderr = &limitWriter{w: &stderr, n: 8 << 10}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	pw.Close()
+	if err != nil {
+		stdout.Close()
 		s.fail(fmt.Errorf("не удалось запустить Claude Code (%s): %w", claudeBin, err))
 		return
 	}
-	exited := make(chan struct{})
-	stopped := make(chan struct{})
+	var waitErr error
+	exited, readAll, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
 	go func() {
 		defer close(stopped)
 		select {
 		case <-ctx.Done():
 			stopTree(cmd.Process, stopGrace)
-			_ = stdout.Close() // вывод мог унаследовать процесс вне группы
 		case <-exited:
+			select {
+			case <-readAll:
+			case <-time.After(stopGrace):
+			}
 		}
+		_ = stdout.Close() // вывод мог остаться открытым у фоновой команды, запущенной claude
 	}()
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 64<<10), 8<<20)
-	for sc.Scan() {
+	r := bufio.NewReaderSize(stdout, 64<<10)
+	for {
+		line, err := readLine(r, maxEvent)
+		if err != nil {
+			break
+		}
 		var ev map[string]any
-		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+		if json.Unmarshal(line, &ev) != nil {
 			continue
 		}
 		s.send(map[string]any{"t": "event", "sid": s.sid, "event": ev})
 		s.observe(ev)
 	}
-	err = cmd.Wait()
-	close(exited)
+	close(readAll)
+	<-exited
 	<-stopped
+	err = waitErr
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil
 	}
@@ -159,6 +178,29 @@ func (s *chatSession) runOnce(text string) {
 			msg = err.Error()
 		}
 		s.fail(fmt.Errorf("Claude Code завершился с ошибкой: %s", msg))
+	}
+}
+
+// maxEvent — предел одной строки вывода claude.
+const maxEvent = 8 << 20
+
+// readLine читает строку; слишком длинную пропускает целиком (пустой ответ), чтобы claude не встал на записи.
+func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	skip := false
+	for {
+		part, more, err := r.ReadLine()
+		if err != nil {
+			return nil, err
+		}
+		if skip = skip || len(line)+len(part) > limit; skip {
+			line = nil
+		} else {
+			line = append(line, part...)
+		}
+		if !more {
+			return line, nil
+		}
 	}
 }
 

@@ -45,7 +45,7 @@ func (k *keychain) Save(token string) error {
 	}
 	// security -i не сообщает об ошибке команды кодом завершения, поэтому сверяем запись
 	if got, err := k.Load(); err != nil || got != token {
-		return errors.New("связка ключей: токен не сохранен")
+		return errors.New("связка ключей: токен не сохранен; если она закрыта, выполните security unlock-keychain и повторите вход")
 	}
 	return nil
 }

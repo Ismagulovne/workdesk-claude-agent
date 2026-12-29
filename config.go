@@ -74,7 +74,7 @@ func (c *Config) loadToken() error {
 }
 
 // saveConfig пишет файл только для владельца. Токен — в системное хранилище, если оно есть, иначе в этот же файл.
-func saveConfig(c *Config) error {
+func saveConfig(c *Config) (err error) {
 	p, err := configPath()
 	if err != nil {
 		return err
@@ -84,12 +84,14 @@ func saveConfig(c *Config) error {
 	}
 	f := *c
 	if secrets != nil {
-		if c.Token != "" {
-			err = secrets.Save(c.Token)
-		} else {
-			err = secrets.Delete()
-		}
-		if err != nil {
+		if c.Token == "" {
+			// файл очищаем, даже если запись не удалилась: в нем мог остаться токен прежней версии
+			defer func() {
+				if derr := secrets.Delete(); err == nil {
+					err = derr
+				}
+			}()
+		} else if err := secrets.Save(c.Token); err != nil {
 			return err
 		}
 		f.Token, f.Keychain = "", c.Token != ""
@@ -147,6 +149,10 @@ func workdeskConfigFiles() []string {
 
 // detectDeviceID читает ID WorkDesk этого компьютера; пусто, если клиент не установлен.
 func detectDeviceID() string {
+	// сначала сам клиент: с 1.5.4 в файле только enc_id, а в старой папке мог остаться прежний ID
+	if id := clientDeviceID(workdeskIDClient); id != "" {
+		return id
+	}
 	for _, f := range workdeskConfigFiles() {
 		b, err := os.ReadFile(f)
 		if err != nil {
@@ -156,7 +162,7 @@ func detectDeviceID() string {
 			return string(m[1])
 		}
 	}
-	return clientDeviceID(workdeskIDClient)
+	return ""
 }
 
 // workdeskIDClient — клиент, у которого можно спросить ID: в файле он теперь зашифрован (enc_id).

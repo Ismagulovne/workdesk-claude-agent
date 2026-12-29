@@ -106,4 +106,12 @@ func TestMacConfigPaths(t *testing.T) {
 	if id := detectDeviceID(); id != "222222222" {
 		t.Fatalf("новая папка должна быть первой: %q", id)
 	}
+
+	// 1.5.4 хранит ID зашифрованным; прежний ID в старой папке не должен победить ответ клиента
+	put("kz.workdesk.WorkDesk", "enc_id = 'xxx'\n")
+	t.Setenv("FAKE_WORKDESK", "getid")
+	workdeskIDClient = os.Args[0]
+	if id := detectDeviceID(); id != "123456789" {
+		t.Fatalf("взят устаревший ID: %q", id)
+	}
 }

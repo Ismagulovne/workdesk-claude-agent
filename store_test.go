@@ -107,3 +107,22 @@ func TestTokenStaysInFileWithoutStore(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 }
+
+// Выход очищает файл, даже если связка ключей недоступна.
+func TestLogoutClearsFileOnStoreError(t *testing.T) {
+	m := &memStore{fail: errors.New("закрыто")}
+	p := useStore(t, m)
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	_ = os.WriteFile(p, []byte(`{"token":"старый"}`), 0o600)
+	c, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Token = ""
+	if err := saveConfig(c); err == nil {
+		t.Fatal("ошибка удаления скрыта")
+	}
+	if b, _ := os.ReadFile(p); strings.Contains(string(b), "старый") {
+		t.Fatalf("токен остался в файле: %s", b)
+	}
+}

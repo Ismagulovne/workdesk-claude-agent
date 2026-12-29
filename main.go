@@ -263,7 +263,7 @@ func runOnce(ctx context.Context, cfg *Config) error {
 		switch m.T {
 		case "open":
 			if old := sessions[m.Sid]; old != nil {
-				closeSession(old)
+				old.Close() // сервер выдает новые sid, это на всякий случай
 				delete(sessions, m.Sid)
 			}
 			if m.Mode == "term" {

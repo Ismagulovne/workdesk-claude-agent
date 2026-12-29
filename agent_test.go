@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -48,6 +49,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func stdinText() string {
+	b, _ := io.ReadAll(os.Stdin)
+	return string(b)
+}
+
 func fakeClaude(args []string) {
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Println("2.1.0 (Claude Code)")
@@ -67,7 +73,7 @@ func fakeClaude(args []string) {
 	}
 	out := func(v any) { b, _ := json.Marshal(v); fmt.Println(string(b)) }
 	out(map[string]any{"type": "system", "subtype": "init", "session_id": sid, "permissionMode": get("--permission-mode")})
-	prompt, allowed := get("-p"), get("--allowedTools")
+	prompt, allowed := stdinText(), get("--allowedTools")
 	if strings.Contains(prompt, "удали") && !strings.Contains(allowed, "Bash") {
 		out(map[string]any{"type": "result", "subtype": "success", "session_id": sid, "result": "нужно разрешение",
 			"permission_denials": []any{map[string]any{"tool_name": "Bash", "tool_use_id": "tu1", "tool_input": map[string]any{"command": "rm tmp.txt"}}}})
@@ -233,14 +239,14 @@ func TestMcpConfigArgs(t *testing.T) {
 	t.Cleanup(func() { workdeskBin = old })
 
 	workdeskBin = ""
-	for _, a := range newChatSession("s", ".", "default", "", nil).args("x") {
+	for _, a := range newChatSession("s", ".", "default", "", nil).args() {
 		if a == "--mcp-config" {
 			t.Fatal("без WorkDesk --mcp-config не нужен")
 		}
 	}
 
 	workdeskBin = "/opt/WorkDesk/WorkDesk"
-	args := newChatSession("s", ".", "default", "", nil).args("x")
+	args := newChatSession("s", ".", "default", "", nil).args()
 	i := -1
 	for k, a := range args {
 		if a == "--mcp-config" {

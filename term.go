@@ -14,6 +14,8 @@ type termSession struct {
 	p    pty.Pty
 	cmd  *pty.Cmd
 	once sync.Once
+	in   chan []byte
+	quit chan struct{} // сеанс закрывают: писать больше некому
 	done chan struct{} // claude завершился сам или остановлен
 }
 
@@ -33,7 +35,20 @@ func startTerm(sid, cwd string, cols, rows int, send func(map[string]any)) (*ter
 		p.Close()
 		return nil, err
 	}
-	t := &termSession{sid: sid, p: p, cmd: cmd, done: make(chan struct{})}
+	t := &termSession{sid: sid, p: p, cmd: cmd, done: make(chan struct{}),
+		in: make(chan []byte, 256), quit: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case b := <-t.in:
+				if _, err := p.Write(b); err != nil {
+					return
+				}
+			case <-t.quit:
+				return
+			}
+		}
+	}()
 	go func() {
 		buf := make([]byte, 32<<10)
 		for {
@@ -61,10 +76,16 @@ func startTerm(sid, cwd string, cols, rows int, send func(map[string]any)) (*ter
 	return t, nil
 }
 
+// In не ждет: программа, которая не читает ввод, иначе остановила бы прием команд сервера и завершение агента.
+// Если она не разобрала уже 256 сообщений, новые отбрасываются.
 func (t *termSession) In(b64 string) {
 	b, err := base64.StdEncoding.DecodeString(b64)
-	if err == nil && len(b) > 0 {
-		_, _ = t.p.Write(b)
+	if err != nil || len(b) == 0 {
+		return
+	}
+	select {
+	case t.in <- b:
+	default:
 	}
 }
 
@@ -72,6 +93,7 @@ func (t *termSession) Resize(cols, rows int) { _ = t.p.Resize(cols, rows) }
 
 func (t *termSession) Close() {
 	t.once.Do(func() {
+		close(t.quit)
 		select {
 		case <-t.done: // вышел сам; его фоновым командам хватит закрытия терминала
 		default:
