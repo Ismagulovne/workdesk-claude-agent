@@ -53,8 +53,10 @@ func (s *chatSession) args(self, sock string) []string {
 		servers["workdesk"] = workdeskServer()
 	}
 	b, _ := json.Marshal(map[string]any{"mcpServers": servers})
+	// Настройки проекта не берем: его hooks, .mcp.json и правила allow выполнили бы команды без вопроса на телефоне.
 	// AskUserQuestion выключен: выбрать вариант на телефоне нельзя, а без него Claude спрашивает обычным текстом
-	return append(a, "--mcp-config", string(b), "--permission-prompt-tool", permTool, "--disallowedTools", "AskUserQuestion")
+	return append(a, "--mcp-config", string(b), "--permission-prompt-tool", permTool,
+		"--disallowedTools", "AskUserQuestion", "--setting-sources", "user")
 }
 
 // Input ставит сообщение в очередь: одновременно идет один запуск claude на сеанс.
@@ -205,6 +207,24 @@ func (s *chatSession) runOnce(text string) {
 		s.fail(fmt.Errorf("Claude Code завершился с ошибкой: %s", msg))
 	}
 }
+
+// fitMessage: сервер разрывает связь со всеми сеансами, если сообщение больше 1 МБ (например, результат чтения картинки),
+// поэтому вместо такого события отправляем короткое.
+func fitMessage(m map[string]any) []byte {
+	b, _ := json.Marshal(m)
+	if len(b) <= maxMessage {
+		return b
+	}
+	ev, _ := m["event"].(map[string]any)
+	short := map[string]any{"type": ev["type"], "subtype": ev["subtype"], "session_id": ev["session_id"], "too_large": true}
+	if ev["type"] == "result" {
+		short["is_error"], short["result"] = true, "Ответ слишком большой, чтобы показать его на телефоне"
+	}
+	b, _ = json.Marshal(map[string]any{"t": m["t"], "sid": m["sid"], "event": short})
+	return b
+}
+
+const maxMessage = 1_000_000
 
 // maxEvent — предел одной строки вывода claude.
 const maxEvent = 8 << 20

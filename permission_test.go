@@ -89,13 +89,24 @@ func TestAskDeniesWithoutAnswer(t *testing.T) {
 	old := askTimeout
 	t.Cleanup(func() { askTimeout = old })
 	askTimeout = 200 * time.Millisecond
-	sent := 0
-	s := newChatSession("s", ".", "", "", func(map[string]any) { sent++ })
+	sent, lastID, closed := 0, "", 0
+	s := newChatSession("s", ".", "", "", nil)
+	s.send = func(m map[string]any) {
+		if m["t"] == "ask_closed" {
+			closed++
+			return
+		}
+		sent++
+		// во время второго вопроса приходит опоздавший ответ на первый; claude при этом повторил tool_use_id
+		if lastID != "" {
+			go s.Answer(lastID, true)
+		}
+		lastID = m["id"].(string)
+	}
 	req := permRequest{Tool: "Bash", Input: json.RawMessage(`{"command":"x"}`), ID: "a"}
-	if d := s.ask(context.Background(), req); d.Behavior != "deny" || sent != 1 {
+	if d := s.ask(context.Background(), req); d.Behavior != "deny" || sent != 1 || closed != 1 {
 		t.Fatalf("без ответа: %+v", d)
 	}
-	s.Answer("a", true) // опоздал
 	if d := s.ask(context.Background(), req); d.Behavior != "deny" {
 		t.Fatalf("поздний ответ открыл следующее действие: %+v", d)
 	}
@@ -108,7 +119,7 @@ func TestAskDeniesWithoutAnswer(t *testing.T) {
 	}
 
 	sent = 0
-	big := permRequest{Tool: "Write", Input: json.RawMessage(`{"content":"` + strings.Repeat("x", maxAsk) + `"}`), ID: "b"}
+	big := permRequest{Tool: "Write", Input: json.RawMessage(`{"content":"` + strings.Repeat("<", maxMessage/5) + `"}`), ID: "b"}
 	if d := s.ask(context.Background(), big); d.Behavior != "deny" || sent != 0 {
 		t.Fatalf("слишком большое действие: %s, отправлено %d", d.Behavior, sent)
 	}
@@ -155,5 +166,63 @@ func TestAskCancelledWhenClaudeLeaves(t *testing.T) {
 	stop()
 	if _, err := os.Stat(sock); err == nil {
 		t.Fatal("сокет остался")
+	}
+}
+
+// Остановка во время вопроса: запрет, телефон узнает, что вопрос закрыт, сокет не остается.
+func TestStopWhileAsking(t *testing.T) {
+	useFakeClaude(t)
+	for name, stop := range map[string]func(*chatSession){"прерывание": (*chatSession).Interrupt, "закрытие": (*chatSession).Close} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir() // длиннее, чем допускает путь к сокету
+			t.Setenv("TMPDIR", tmp+"/"+strings.Repeat("д", 60))
+			_ = os.MkdirAll(os.Getenv("TMPDIR"), 0o700)
+			c := &collector{ch: make(chan map[string]any, 100)}
+			s := newChatSession("s", t.TempDir(), "", "", c.send)
+			s.Input("удали a")
+			id := c.next(t, "ask")["id"]
+			start := time.Now()
+			stop(s)
+			if got := c.next(t, "ask_closed"); got["id"] != id {
+				t.Fatalf("закрыт другой вопрос: %v", got)
+			}
+			s.Close()
+			if d := time.Since(start); d > 5*time.Second {
+				t.Fatalf("остановка заняла %s", d)
+			}
+			if len(s.asks) != 0 {
+				t.Fatal("вопрос остался")
+			}
+		})
+	}
+}
+
+func TestFitMessage(t *testing.T) {
+	big := strings.Repeat("x", 2<<20)
+	for _, typ := range []string{"user", "result"} {
+		b := fitMessage(map[string]any{"t": "event", "sid": "s", "event": map[string]any{"type": typ, "result": big}})
+		var m struct {
+			T, Sid string
+			Event  struct {
+				Type, Result string
+				IsError      bool `json:"is_error"`
+			}
+		}
+		if err := json.Unmarshal(b, &m); err != nil || len(b) > maxMessage || m.T != "event" || m.Sid != "s" || m.Event.Type != typ {
+			t.Fatalf("%s: %d байт, %v", typ, len(b), err)
+		}
+		if typ == "result" && (!m.Event.IsError || m.Event.Result == "") {
+			t.Fatal("пользователь не узнает, что ответ не показан")
+		}
+	}
+	small := map[string]any{"t": "event", "sid": "s"}
+	if want, _ := json.Marshal(small); string(fitMessage(small)) != string(want) {
+		t.Fatal("обычное сообщение изменено")
+	}
+}
+
+func TestProjectSettingsAreIgnored(t *testing.T) {
+	if a := strings.Join(newChatSession("s", ".", "", "", nil).args("a", "s"), " "); !strings.Contains(a, "--setting-sources user") {
+		t.Fatalf("аргументы: %s", a)
 	}
 }

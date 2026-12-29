@@ -149,15 +149,15 @@ func TestChatResumeAndPermissions(t *testing.T) {
 	// на телефон уходит точная команда, и разрешение возвращает ровно ее
 	s.Input("удали tmp.txt")
 	ask := c.next(t, "ask")
-	if ask["tool"] != "Bash" || ask["id"] != "tu0" || askedCommand(ask) != "rm tmp.txt" {
+	if ask["tool"] != "Bash" || ask["tool_use_id"] != "tu0" || askedCommand(ask) != "rm tmp.txt" {
 		t.Fatalf("ask: %v", ask)
 	}
 	s.Answer("чужой", true)
-	s.Answer("tu0", true)
+	s.Answer(ask["id"].(string), true)
 	if got := resultText(t, c); !strings.HasSuffix(got, `| {"behavior":"allow","updatedInput":{"command":"rm tmp.txt"}};`) {
 		t.Fatalf("после разрешения: %q", got)
 	}
-	s.Answer("tu0", true) // поздний ответ ничего не открывает
+	s.Answer(ask["id"].(string), true) // поздний ответ ничего не открывает
 
 	// разрешение было разовым: та же команда спрашивает снова
 	s.Input("удали tmp.txt")

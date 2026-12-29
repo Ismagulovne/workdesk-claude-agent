@@ -208,7 +208,7 @@ func runOnce(ctx context.Context, cfg *Config) error {
 
 	var wmu sync.Mutex
 	send := func(m map[string]any) {
-		b, _ := json.Marshal(m)
+		b := fitMessage(m)
 		wmu.Lock()
 		defer wmu.Unlock()
 		wctx, cancel := context.WithTimeout(ctx, 30*time.Second)

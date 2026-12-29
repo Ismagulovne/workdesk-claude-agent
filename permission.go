@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -23,8 +24,6 @@ const (
 	permServer    = "workdesk_permission"
 	permTool      = "mcp__" + permServer + "__approve"
 	permServerCmd = "permission-server"
-
-	maxAsk = 900 << 10 // сервер принимает сообщения до 1 МБ
 )
 
 // askTimeout — сколько ждать ответа с телефона; дальше запрет.
@@ -75,7 +74,10 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 	if r.Tool == "" || !json.Valid(r.Input) {
 		return deny("Непонятный запрос разрешения")
 	}
-	if len(r.Input) > maxAsk {
+	id := randomID() // свой у каждого вопроса: опоздавший ответ не должен подойти к другому действию
+	question := map[string]any{"t": "ask", "sid": s.sid, "id": id, "tool_use_id": r.ID, "tool": r.Tool, "input": r.Input,
+		"reason": "Claude Code запросил действие, которое не разрешено в этом сеансе"}
+	if b, err := json.Marshal(question); err != nil || len(b) > maxMessage {
 		return deny("Действие слишком большое, чтобы показать его на телефоне целиком. Раздели его на части.")
 	}
 	answer := make(chan bool, 1)
@@ -84,19 +86,18 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 		s.mu.Unlock()
 		return deny("Сеанс закрыт")
 	}
-	if _, busy := s.asks[r.ID]; busy || !sessionIDRe.MatchString(r.ID) || len(r.ID) > 64 {
-		r.ID = randomID()
-	}
-	s.asks[r.ID] = answer
+	s.asks[id] = answer
 	s.mu.Unlock()
-	defer func() {
+	// вопрос закрыт без ответа: телефон должен убрать его, нажатие уже ничего не изменит
+	expire := func(reason string) permDecision {
 		s.mu.Lock()
-		delete(s.asks, r.ID)
+		delete(s.asks, id)
 		s.mu.Unlock()
-	}()
+		s.send(map[string]any{"t": "ask_closed", "sid": s.sid, "id": id, "reason": reason})
+		return deny(reason)
+	}
 
-	s.send(map[string]any{"t": "ask", "sid": s.sid, "id": r.ID, "tool": r.Tool, "input": r.Input,
-		"reason": "Claude Code запросил действие, которое не разрешено в этом сеансе"})
+	s.send(question)
 	timer := time.NewTimer(askTimeout)
 	defer timer.Stop()
 	select {
@@ -106,9 +107,9 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 		}
 		return deny("Пользователь запретил это действие. Предложи другой способ или остановись.")
 	case <-timer.C:
-		return deny("Нет ответа с телефона. Действие не выполнено.")
+		return expire("Нет ответа с телефона. Действие не выполнено.")
 	case <-ctx.Done():
-		return deny("Сеанс прерван")
+		return expire("Сеанс прерван")
 	}
 }
 
@@ -130,6 +131,14 @@ func (s *chatSession) servePermissions(ctx context.Context) (sock string, stop f
 	}
 	sock = filepath.Join(dir, "s")
 	l, err := net.Listen("unix", sock)
+	if err != nil && runtime.GOOS != "windows" { // путь к сокету ограничен примерно 100 байтами, а TMPDIR бывает длиннее
+		os.RemoveAll(dir)
+		if dir, err = os.MkdirTemp("/tmp", "wdc"); err != nil {
+			return "", nil, err
+		}
+		sock = filepath.Join(dir, "s")
+		l, err = net.Listen("unix", sock)
+	}
 	if err != nil {
 		os.RemoveAll(dir)
 		return "", nil, err
@@ -163,7 +172,7 @@ func (s *chatSession) servePermission(ctx context.Context, c net.Conn) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer c.Close()
-	unblock := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
+	unblock := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now().Add(time.Second)) }) // секунда на сам отказ
 	defer unblock()
 	var r permRequest
 	dec := json.NewDecoder(c)
@@ -174,7 +183,6 @@ func (s *chatSession) servePermission(ctx context.Context, c net.Conn) {
 		_, _ = dec.Token()
 		cancel()
 	}()
-	_ = c.SetWriteDeadline(time.Now().Add(askTimeout + 10*time.Second))
 	_ = json.NewEncoder(c).Encode(s.ask(ctx, r))
 }
 
