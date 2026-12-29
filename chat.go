@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,8 +26,7 @@ type chatSession struct {
 
 	mu        sync.Mutex
 	sessionID string
-	allowed   map[string]bool
-	asks      map[string]string // id запроса разрешения -> инструмент
+	asks      map[string]chan bool // запросы разрешения, которые ждут ответа телефона
 	cancel    context.CancelFunc
 	running   bool
 	queue     []string
@@ -40,26 +38,23 @@ type chatSession struct {
 const stopGrace = 3 * time.Second
 
 func newChatSession(sid, cwd, permission, resume string, send func(map[string]any)) *chatSession {
-	return &chatSession{sid: sid, cwd: cwd, permission: permission, sessionID: resume, send: send,
-		allowed: map[string]bool{}, asks: map[string]string{}}
+	return &chatSession{sid: sid, cwd: cwd, permission: safePermission(permission), sessionID: safeResume(resume), send: send,
+		asks: map[string]chan bool{}}
 }
 
 // args не содержит текст сообщения: он идет в stdin, иначе «- исправь» или «--version» claude принял бы за параметр.
-func (s *chatSession) args() []string {
+func (s *chatSession) args(self, sock string) []string {
 	a := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", s.permission}
 	if s.sessionID != "" {
 		a = append(a, "--resume", s.sessionID)
 	}
-	a = append(a, mcpConfigArgs()...)
-	if len(s.allowed) > 0 {
-		tools := make([]string, 0, len(s.allowed))
-		for t := range s.allowed {
-			tools = append(tools, t)
-		}
-		sort.Strings(tools)
-		a = append(a, "--allowedTools", strings.Join(tools, ","))
+	servers := map[string]any{permServer: map[string]any{"type": "stdio", "command": self, "args": []string{permServerCmd, sock}}}
+	if workdeskBin != "" {
+		servers["workdesk"] = workdeskServer()
 	}
-	return a
+	b, _ := json.Marshal(map[string]any{"mcpServers": servers})
+	// AskUserQuestion выключен: выбрать вариант на телефоне нельзя, а без него Claude спрашивает обычным текстом
+	return append(a, "--mcp-config", string(b), "--permission-prompt-tool", permTool, "--disallowedTools", "AskUserQuestion")
 }
 
 // Input ставит сообщение в очередь: одновременно идет один запуск claude на сеанс.
@@ -104,10 +99,24 @@ func (s *chatSession) runOnce(text string) {
 		cancel()
 		return
 	}
-	args := s.args()
 	s.cancel = cancel
 	s.mu.Unlock()
 	defer cancel()
+
+	self, err := os.Executable()
+	if err != nil {
+		s.fail(err)
+		return
+	}
+	sock, stopPermissions, err := s.servePermissions(ctx)
+	if err != nil {
+		s.fail(err)
+		return
+	}
+	defer stopPermissions()
+	s.mu.Lock()
+	args := s.args(self, sock)
+	s.mu.Unlock()
 
 	cmd := exec.Command(claudeBin, args...)
 	cmd.Dir = s.cwd
@@ -220,48 +229,12 @@ func readLine(r *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
-// observe запоминает session_id и превращает отказы в разрешениях в запросы на телефон.
+// observe запоминает session_id для --resume.
 func (s *chatSession) observe(ev map[string]any) {
 	if id, ok := ev["session_id"].(string); ok && id != "" {
 		s.mu.Lock()
 		s.sessionID = id
 		s.mu.Unlock()
-	}
-	if ev["type"] != "result" {
-		return
-	}
-	denials, _ := ev["permission_denials"].([]any)
-	for _, d := range denials {
-		m, _ := d.(map[string]any)
-		tool, _ := m["tool_name"].(string)
-		id, _ := m["tool_use_id"].(string)
-		if tool == "" || id == "" {
-			continue
-		}
-		s.mu.Lock()
-		s.asks[id] = tool
-		s.mu.Unlock()
-		s.send(map[string]any{"t": "ask", "sid": s.sid, "id": id, "tool": tool, "input": m["tool_input"],
-			"reason": "Claude Code запросил действие, которое не разрешено в этом сеансе"})
-	}
-}
-
-// Answer: при разрешении инструмент добавляется в --allowedTools и Claude продолжает работу.
-func (s *chatSession) Answer(id string, allow bool) {
-	s.mu.Lock()
-	tool, ok := s.asks[id]
-	delete(s.asks, id)
-	if ok && allow {
-		s.allowed[tool] = true
-	}
-	s.mu.Unlock()
-	if !ok {
-		return
-	}
-	if allow {
-		s.Input(fmt.Sprintf("Пользователь разрешил инструмент %s. Продолжай задачу.", tool))
-	} else {
-		s.Input(fmt.Sprintf("Пользователь запретил инструмент %s. Не используй его; предложи другой способ или остановись.", tool))
 	}
 }
 

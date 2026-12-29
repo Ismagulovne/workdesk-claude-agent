@@ -18,6 +18,10 @@ import (
 
 // TestMain: с FAKE_CLAUDE=1 тестовый бинарник ведет себя как `claude -p ... --output-format stream-json`.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == permServerCmd { // claude запускает его из --mcp-config
+		main()
+		os.Exit(0)
+	}
 	if os.Getenv("FAKE_CLAUDE") == "1" {
 		fakeClaude(os.Args[1:])
 		os.Exit(0)
@@ -73,13 +77,11 @@ func fakeClaude(args []string) {
 	}
 	out := func(v any) { b, _ := json.Marshal(v); fmt.Println(string(b)) }
 	out(map[string]any{"type": "system", "subtype": "init", "session_id": sid, "permissionMode": get("--permission-mode")})
-	prompt, allowed := stdinText(), get("--allowedTools")
-	if strings.Contains(prompt, "удали") && !strings.Contains(allowed, "Bash") {
-		out(map[string]any{"type": "result", "subtype": "success", "session_id": sid, "result": "нужно разрешение",
-			"permission_denials": []any{map[string]any{"tool_name": "Bash", "tool_use_id": "tu1", "tool_input": map[string]any{"command": "rm tmp.txt"}}}})
-		return
+	prompt, decisions := stdinText(), ""
+	if strings.Contains(prompt, "удали") { // по одному запросу разрешения на каждый файл
+		decisions = askLikeClaude(get("--mcp-config"), get("--permission-prompt-tool"), strings.Fields(prompt)[1:])
 	}
-	out(map[string]any{"type": "result", "subtype": "success", "session_id": sid, "result": "ok: " + prompt + " | allowed=" + allowed})
+	out(map[string]any{"type": "result", "subtype": "success", "session_id": sid, "result": "ok: " + prompt + " | " + decisions})
 }
 
 func useFakeClaude(t *testing.T) {
@@ -126,13 +128,15 @@ func resultText(t *testing.T, c *collector) string {
 	}
 }
 
+func askedCommand(ask map[string]any) any { return ask["input"].(map[string]any)["command"] }
+
 func TestChatResumeAndPermissions(t *testing.T) {
 	useFakeClaude(t)
 	c := &collector{ch: make(chan map[string]any, 100)}
 	s := newChatSession("s1", t.TempDir(), "default", "", c.send)
 
 	s.Input("привет")
-	if got := resultText(t, c); got != "ok: привет | allowed=" {
+	if got := resultText(t, c); got != "ok: привет | " {
 		t.Fatalf("первый ответ: %q", got)
 	}
 	s.mu.Lock()
@@ -142,18 +146,35 @@ func TestChatResumeAndPermissions(t *testing.T) {
 		t.Fatalf("session_id не запомнен: %q", id)
 	}
 
+	// на телефон уходит точная команда, и разрешение возвращает ровно ее
 	s.Input("удали tmp.txt")
-	resultText(t, c)
 	ask := c.next(t, "ask")
-	if ask["tool"] != "Bash" || ask["id"] != "tu1" {
+	if ask["tool"] != "Bash" || ask["id"] != "tu0" || askedCommand(ask) != "rm tmp.txt" {
 		t.Fatalf("ask: %v", ask)
 	}
-
-	s.Answer("tu1", true)
-	if got := resultText(t, c); !strings.Contains(got, "allowed=Bash") || !strings.Contains(got, "разрешил") {
+	s.Answer("чужой", true)
+	s.Answer("tu0", true)
+	if got := resultText(t, c); !strings.HasSuffix(got, `| {"behavior":"allow","updatedInput":{"command":"rm tmp.txt"}};`) {
 		t.Fatalf("после разрешения: %q", got)
 	}
-	s.Answer("tu1", true) // повторный ответ игнорируется
+	s.Answer("tu0", true) // поздний ответ ничего не открывает
+
+	// разрешение было разовым: та же команда спрашивает снова
+	s.Input("удали tmp.txt")
+	s.Answer(c.next(t, "ask")["id"].(string), false)
+	if got := resultText(t, c); !strings.Contains(got, `"behavior":"deny"`) || strings.Contains(got, "allow") {
+		t.Fatalf("после запрета: %q", got)
+	}
+
+	// два запроса сразу: каждый ответ относится к своему
+	s.Input("удали a b")
+	for i := 0; i < 2; i++ {
+		ask := c.next(t, "ask")
+		s.Answer(ask["id"].(string), askedCommand(ask) == "rm b")
+	}
+	if got := resultText(t, c); strings.Count(got, "allow") != 1 || !strings.Contains(got, `"allow","updatedInput":{"command":"rm b"}`) {
+		t.Fatalf("два запроса: %q", got)
+	}
 	s.Close()
 }
 
@@ -203,7 +224,7 @@ func TestAgentOverWebSocket(t *testing.T) {
 	toAgent <- map[string]any{"t": "open", "sid": "x1", "mode": "chat", "permission": "plan"}
 	c.next(t, "opened")
 	toAgent <- map[string]any{"t": "input", "sid": "x1", "text": "статус"}
-	if r := resultText(t, c); r != "ok: статус | allowed=" {
+	if r := resultText(t, c); r != "ok: статус | " {
 		t.Fatalf("ответ: %q", r)
 	}
 	close(toAgent)
@@ -239,14 +260,12 @@ func TestMcpConfigArgs(t *testing.T) {
 	t.Cleanup(func() { workdeskBin = old })
 
 	workdeskBin = ""
-	for _, a := range newChatSession("s", ".", "default", "", nil).args() {
-		if a == "--mcp-config" {
-			t.Fatal("без WorkDesk --mcp-config не нужен")
-		}
+	if strings.Contains(strings.Join(newChatSession("s", ".", "default", "", nil).args("/agent", "/sock"), " "), `"workdesk":`) {
+		t.Fatal("WorkDesk подключен, хотя его нет")
 	}
 
 	workdeskBin = "/opt/WorkDesk/WorkDesk"
-	args := newChatSession("s", ".", "default", "", nil).args()
+	args := newChatSession("s", ".", "default", "", nil).args("/agent", "/sock")
 	i := -1
 	for k, a := range args {
 		if a == "--mcp-config" {
@@ -268,6 +287,9 @@ func TestMcpConfigArgs(t *testing.T) {
 	s := cfg.McpServers["workdesk"]
 	if s.Command != workdeskBin || len(s.Args) != 1 || s.Args[0] != "--mcp" {
 		t.Fatalf("конфиг MCP: %+v", cfg)
+	}
+	if p := cfg.McpServers[permServer]; p.Command != "/agent" || strings.Join(p.Args, " ") != permServerCmd+" /sock" {
+		t.Fatalf("сервер разрешений: %+v", cfg)
 	}
 }
 

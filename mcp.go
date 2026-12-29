@@ -47,14 +47,16 @@ func detectWorkdesk() string {
 	return ""
 }
 
-// mcpConfigArgs — аргументы claude для подключения WorkDesk как MCP-сервера.
+func workdeskServer() map[string]any {
+	return map[string]any{"type": "stdio", "command": workdeskBin, "args": []string{"--mcp"}}
+}
+
+// mcpConfigArgs — аргументы claude режима term для подключения WorkDesk как MCP-сервера.
 func mcpConfigArgs() []string {
 	if workdeskBin == "" {
 		return nil
 	}
-	b, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"workdesk": map[string]any{"type": "stdio", "command": workdeskBin, "args": []string{"--mcp"}},
-	}})
+	b, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"workdesk": workdeskServer()}})
 	return []string{"--mcp-config", string(b)}
 }
 

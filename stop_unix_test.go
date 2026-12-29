@@ -291,13 +291,13 @@ printf '{"type":"result","session_id":"%s"}\n' "$(cat)"
 	}
 }
 
-// Связь подвисла дольше stopGrace, а claude уже вышел: ответ и запрос разрешения не теряются.
+// Связь подвисла дольше stopGrace, а claude уже вышел: последний ответ не теряется.
 func TestSlowSendKeepsLastEvents(t *testing.T) {
 	old := claudeBin
 	t.Cleanup(func() { claudeBin = old })
 	claudeBin = script(t, t.TempDir(), `echo '{"type":"system","session_id":"x"}'
 sleep 0.3
-echo '{"type":"result","session_id":"x","permission_denials":[{"tool_name":"Bash","tool_use_id":"a"}]}'
+echo '{"type":"result","session_id":"x"}'
 `)
 	c := &collector{ch: make(chan map[string]any, 100)}
 	var first sync.Once
@@ -307,7 +307,10 @@ echo '{"type":"result","session_id":"x","permission_denials":[{"tool_name":"Bash
 	})
 	defer s.Close()
 	s.Input("привет")
-	c.next(t, "ask")
+	c.next(t, "event")
+	if ev := c.next(t, "event")["event"].(map[string]any); ev["type"] != "result" {
+		t.Fatalf("событие: %v", ev)
+	}
 }
 
 // claude вышел, а его фоновая команда держит вывод: остановка в этот момент завершает и ее.

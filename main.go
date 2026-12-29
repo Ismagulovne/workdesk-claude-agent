@@ -43,6 +43,12 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+	if os.Args[1] == permServerCmd && len(os.Args) == 3 { // запускает claude, см. permission.go
+		if err := runPermissionServer(os.Args[2], os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatalf("настройки: %v", err)
@@ -114,7 +120,8 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), sigs...)
 		defer stop()
 		if err := runForever(ctx, cfg); err != nil {
-			log.Fatal(err)
+			// Код 0: перезапуск ничего не исправит, и автозапуск (KeepAlive, SuccessfulExit=false) не поднимет агент снова.
+			log.Print(err)
 		}
 	default:
 		usage()
@@ -235,8 +242,11 @@ func runOnce(ctx context.Context, cfg *Config) error {
 	for {
 		_, data, err := c.Read(ctx)
 		if err != nil {
-			if websocket.CloseStatus(err) == 4001 {
+			switch websocket.CloseStatus(err) {
+			case 4001:
 				return errReplaced
+			case 4401:
+				return errUnauthorized
 			}
 			return err
 		}
