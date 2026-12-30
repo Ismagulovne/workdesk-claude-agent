@@ -13,6 +13,7 @@ type termSession struct {
 	sid  string
 	p    pty.Pty
 	cmd  *pty.Cmd
+	tree *procTree
 	once sync.Once
 	in   chan []byte
 	quit chan struct{} // сеанс закрывают: писать больше некому
@@ -30,12 +31,19 @@ func startTerm(sid, cwd string, cols, rows int, send func(map[string]any)) (*ter
 	}
 	cmd := p.Command(claudeBin, mcpConfigArgs()...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	tree := newTree()
+	cmd.SysProcAttr = tree.attr()
+	cmd.Env = tree.env(append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor"))
 	if err := cmd.Start(); err != nil {
 		p.Close()
 		return nil, err
 	}
-	t := &termSession{sid: sid, p: p, cmd: cmd, done: make(chan struct{}),
+	if err := tree.started(cmd.Process); err != nil {
+		_ = cmd.Wait()
+		p.Close()
+		return nil, err
+	}
+	t := &termSession{sid: sid, p: p, cmd: cmd, tree: tree, done: make(chan struct{}),
 		in: make(chan []byte, 256), quit: make(chan struct{})}
 	go func() {
 		for {
@@ -94,11 +102,7 @@ func (t *termSession) Resize(cols, rows int) { _ = t.p.Resize(cols, rows) }
 func (t *termSession) Close() {
 	t.once.Do(func() {
 		close(t.quit)
-		select {
-		case <-t.done: // вышел сам; его фоновым командам хватит закрытия терминала
-		default:
-			stopTree(t.cmd.Process, stopGrace)
-		}
+		t.tree.stop(stopGrace) // и фоновые команды, если claude вышел сам
 		_ = t.p.Close()
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -51,6 +52,52 @@ func login(server, username, password, device string) (string, error) {
 		return "", errors.New("нужна двухэтапная проверка: войдите через консоль, вход по коду агент пока не поддерживает")
 	}
 	return r.AccessToken, nil
+}
+
+// cmdLogout отзывает токен на сервере и стирает его на компьютере. Работающий агент замечает это сам (Config.changed).
+// Локально стираем, даже если сервер не ответил или файл настроек испорчен.
+func cmdLogout(cfg *Config) error {
+	if err := cfg.loadToken(); err != nil {
+		log.Print(err)
+	}
+	if cfg.Token != "" {
+		if err := revoke(cfg); err != nil {
+			log.Printf("%s: %v", cfg.Server, err)
+		}
+	}
+	cfg.Token = ""
+	if err := saveConfig(cfg); err != nil {
+		return err
+	}
+	p, err := configPath()
+	if err != nil {
+		return err
+	}
+	tmp, _ := filepath.Glob(filepath.Join(filepath.Dir(p), "claude-agent-*.tmp")) // остаются после сбоя при записи
+	for _, f := range tmp {
+		if err := os.Remove(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func revoke(cfg *Config) error {
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(cfg.Server, "/")+"/api/logout", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("сервер ответил %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func prompt(in *bufio.Reader, label string) string {

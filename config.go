@@ -22,6 +22,7 @@ type Config struct {
 	Username string `json:"username"`
 	Device   string `json:"device"`
 	Cwd      string `json:"cwd"`
+	watch    bool   // следить за файлом настроек: выход и новый вход действуют и на работающий агент
 	Claude   string `json:"claude,omitempty"` // где был claude при входе: для автозапуска без PATH
 }
 
@@ -33,7 +34,7 @@ func configPath() (string, error) {
 	return filepath.Join(dir, "WorkDesk", "claude-agent.json"), nil
 }
 
-func loadConfig() (*Config, error) {
+func readConfig() (*Config, error) {
 	p, err := configPath()
 	if err != nil {
 		return nil, err
@@ -51,6 +52,37 @@ func loadConfig() (*Config, error) {
 	}
 	if c.Server == "" {
 		c.Server = defaultServer
+	}
+	return c, nil
+}
+
+// changed: в файле настроек уже другой вход или его нет. Файл не прочитался - считаем, что всё по-прежнему.
+func (c *Config) changed() bool {
+	f, err := readConfig()
+	if err != nil || !c.watch {
+		return false
+	}
+	return f.Server != c.Server || f.Username != c.Username || f.Device != c.Device || f.Keychain != c.Keychain ||
+		!c.Keychain && f.Token != c.Token
+}
+
+// reload возвращает текущий вход из настроек; пустой Token - компьютер отвязан.
+func (c *Config) reload() (*Config, error) {
+	f, err := readConfig()
+	if err != nil {
+		return nil, err
+	}
+	if err := f.loadToken(); err != nil {
+		return nil, err
+	}
+	f.Cwd, f.watch = c.Cwd, c.watch
+	return f, nil
+}
+
+func loadConfig() (*Config, error) {
+	c, err := readConfig()
+	if err != nil {
+		return nil, err
 	}
 	if secrets != nil && c.Token != "" { // файл прежней версии: переносим токен из открытого вида
 		if err := saveConfig(c); err != nil {
@@ -110,7 +142,11 @@ func saveConfig(c *Config) (err error) {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), p)
+	if err := os.Rename(tmp.Name(), p); err != nil {
+		return err
+	}
+	c.Keychain = f.Keychain
+	return nil
 }
 
 var idLine = regexp.MustCompile(`(?m)^\s*id\s*=\s*['"]?([0-9]{6,12})['"]?\s*$`)

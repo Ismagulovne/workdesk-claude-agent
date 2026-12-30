@@ -50,6 +50,10 @@ func main() {
 		return
 	}
 	cfg, err := loadConfig()
+	if err != nil && os.Args[1] == "logout" { // испорченный файл не должен мешать стереть токен
+		log.Printf("настройки: %v", err)
+		cfg, err = &Config{Server: defaultServer, Keychain: secrets != nil}, nil
+	}
 	if err != nil {
 		log.Fatalf("настройки: %v", err)
 	}
@@ -90,8 +94,7 @@ func main() {
 			log.Fatalf("вход не выполнен: %v", err)
 		}
 	case "logout":
-		cfg.Token = ""
-		if err := saveConfig(cfg); err != nil {
+		if err := cmdLogout(cfg); err != nil {
 			log.Fatal(err)
 		}
 		fmt.Println("Компьютер отвязан.")
@@ -112,6 +115,7 @@ func main() {
 		if cfg.Cwd == "" {
 			cfg.Cwd, _ = os.UserHomeDir()
 		}
+		cfg.watch = true
 		// SIGTERM присылают launchd и systemd, SIGHUP — закрытие окна терминала
 		sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
 		if !signal.Ignored(syscall.SIGHUP) { // запуск через nohup
@@ -156,6 +160,7 @@ func wsURL(cfg *Config) (string, error) {
 
 var (
 	errUnauthorized = errors.New("сервер отклонил токен: выполните workdesk-claude login заново")
+	errLoggedOut    = errors.New("Компьютер отвязан.")
 	errReplaced     = errors.New("этот компьютер подключился к серверу из другого окна агента; это окно завершает работу")
 )
 
@@ -164,7 +169,17 @@ func runForever(ctx context.Context, cfg *Config) error {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := runOnce(ctx, cfg)
+		err := runWatched(ctx, cfg)
+		if cfg.watch && ctx.Err() == nil && (cfg.changed() || errors.Is(err, errUnauthorized)) {
+			fresh, rerr := cfg.reload()
+			if rerr == nil && fresh.Token == "" {
+				return errLoggedOut
+			}
+			if rerr == nil && (cfg.changed() || fresh.Token != cfg.Token) { // за это время вошли заново
+				cfg = fresh
+				continue
+			}
+		}
 		if errors.Is(err, errUnauthorized) || errors.Is(err, errReplaced) {
 			return err
 		}
@@ -185,6 +200,33 @@ func runForever(ctx context.Context, cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// watchEvery - как часто работающий агент проверяет, не отвязали ли компьютер.
+const watchEvery = time.Second
+
+// runWatched - одно подключение; обрывается, если в настройках выход или другой вход.
+func runWatched(ctx context.Context, cfg *Config) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if cfg.watch {
+		go func() {
+			tick := time.NewTicker(watchEvery)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					if cfg.changed() {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+	return runOnce(ctx, cfg)
 }
 
 type session interface{ Close() }

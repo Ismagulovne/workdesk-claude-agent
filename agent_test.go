@@ -22,6 +22,10 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
+	if role := os.Getenv("LONG_RUN"); role != "" && (len(os.Args) == 1 || !strings.HasPrefix(os.Args[1], "-test.")) {
+		longRun(role, os.Getenv("LONG_FILE"))
+		os.Exit(0)
+	}
 	if os.Getenv("FAKE_CLAUDE") == "1" {
 		fakeClaude(os.Args[1:])
 		os.Exit(0)

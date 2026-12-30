@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ type chatSession struct {
 	sessionID string
 	asks      map[string]chan bool // запросы разрешения, которые ждут ответа телефона
 	cancel    context.CancelFunc
+	left      []*procTree // claude вышел, а его фоновые команды ещё работают: завершаются вместе с сеансом
 	running   bool
 	queue     []string
 	closed    bool
@@ -56,7 +58,24 @@ func (s *chatSession) args(self, sock string) []string {
 	// Настройки проекта не берем: его hooks, .mcp.json и правила allow выполнили бы команды без вопроса на телефоне.
 	// AskUserQuestion выключен: выбрать вариант на телефоне нельзя, а без него Claude спрашивает обычным текстом
 	return append(a, "--mcp-config", string(b), "--permission-prompt-tool", permTool,
-		"--disallowedTools", "AskUserQuestion", "--setting-sources", "user")
+		"--disallowedTools", "AskUserQuestion", "--setting-sources", "user", "--settings", askSettings)
+}
+
+// askSettings: удаление файлов и команды git подтверждает человек, в любом режиме сеанса.
+const askSettings = `{"permissions":{"ask":["Bash(rm:*)","Bash(rmdir:*)","Bash(git:*)","PowerShell(Remove-Item:*)","PowerShell(git:*)"]}}`
+
+// gitEnv дополняет настройки git для команд Claude, не теряя заданных пользователем.
+func gitEnv(env []string) []string {
+	n := 0
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			if n, _ = strconv.Atoi(v); n < 0 {
+				n = 0
+			}
+		}
+	}
+	i := strconv.Itoa(n)
+	return append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(n+1), "GIT_CONFIG_KEY_"+i+"=core.fsmonitor", "GIT_CONFIG_VALUE_"+i+"=false")
 }
 
 // Input ставит сообщение в очередь: одновременно идет один запуск claude на сеанс.
@@ -73,15 +92,24 @@ func (s *chatSession) Input(text string) {
 	}
 	s.running = true
 	s.loops.Add(1)
+	ctx := s.newRun()
 	s.mu.Unlock()
-	go s.loop(text)
+	go s.loop(ctx, text)
 }
 
-func (s *chatSession) loop(text string) {
+// newRun вызывается под s.mu: «Стоп», пришедший сразу после сообщения, должен остановить именно его.
+func (s *chatSession) newRun() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	return ctx
+}
+
+func (s *chatSession) loop(ctx context.Context, text string) {
 	defer s.loops.Done()
 	for {
-		s.runOnce(text)
+		s.runOnce(ctx, text)
 		s.mu.Lock()
+		s.cancel()
 		if len(s.queue) == 0 {
 			s.running = false
 			s.mu.Unlock()
@@ -89,22 +117,16 @@ func (s *chatSession) loop(text string) {
 		}
 		text = s.queue[0]
 		s.queue = s.queue[1:]
+		ctx = s.newRun()
 		s.mu.Unlock()
 	}
 }
 
-func (s *chatSession) runOnce(text string) {
-	ctx, cancel := context.WithCancel(context.Background())
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		cancel()
+func (s *chatSession) runOnce(ctx context.Context, text string) {
+	if ctx.Err() != nil {
+		s.interrupted()
 		return
 	}
-	s.cancel = cancel
-	s.mu.Unlock()
-	defer cancel()
-
 	self, err := os.Executable()
 	if err != nil {
 		s.fail(err)
@@ -124,7 +146,9 @@ func (s *chatSession) runOnce(text string) {
 	cmd.Dir = s.cwd
 	cmd.WaitDelay = stopGrace // фоновая команда, держащая stderr, не должна подвесить Wait
 	hideWindow(cmd)
-	ownGroup(cmd)
+	tree := newTree()
+	tree.prepare(cmd)
+	cmd.Env = tree.env(gitEnv(cmd.Environ()))
 	cmd.Stdin = strings.NewReader(text)
 	stdout, pw, err := os.Pipe()
 	if err != nil {
@@ -136,6 +160,11 @@ func (s *chatSession) runOnce(text string) {
 	cmd.Stderr = &limitWriter{w: &stderr, n: 8 << 10}
 	err = cmd.Start()
 	pw.Close()
+	if err == nil {
+		if err = tree.started(cmd.Process); err != nil {
+			_ = cmd.Wait()
+		}
+	}
 	if err != nil {
 		stdout.Close()
 		s.fail(fmt.Errorf("не удалось запустить Claude Code (%s): %w", claudeBin, err))
@@ -152,7 +181,7 @@ func (s *chatSession) runOnce(text string) {
 		defer close(stopped)
 		select {
 		case <-ctx.Done():
-			stopTree(cmd.Process, stopGrace)
+			tree.stop(stopGrace)
 		case <-exited:
 			// Ждем конца вывода. Срок идет, только пока читать нечего: если медленно уходит на сервер
 			// уже прочитанное, закрывать рано, иначе пропадет последний ответ.
@@ -162,7 +191,7 @@ func (s *chatSession) runOnce(text string) {
 				case <-readAll:
 					idle = stopGrace
 				case <-ctx.Done():
-					stopTree(cmd.Process, stopGrace)
+					tree.stop(stopGrace)
 					idle = stopGrace
 				case <-time.After(tick):
 					if !reading.Load() {
@@ -196,8 +225,16 @@ func (s *chatSession) runOnce(text string) {
 		err = nil
 	}
 	if ctx.Err() != nil {
-		s.send(map[string]any{"t": "event", "sid": s.sid, "event": map[string]any{"type": "workdesk", "subtype": "interrupted"}})
+		tree.stop(stopGrace)
+		s.interrupted()
 		return
+	}
+	if tree.left() {
+		s.mu.Lock()
+		s.left = append(s.left, tree)
+		s.mu.Unlock()
+	} else {
+		tree.release()
 	}
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
@@ -206,6 +243,10 @@ func (s *chatSession) runOnce(text string) {
 		}
 		s.fail(fmt.Errorf("Claude Code завершился с ошибкой: %s", msg))
 	}
+}
+
+func (s *chatSession) interrupted() {
+	s.send(map[string]any{"t": "event", "sid": s.sid, "event": map[string]any{"type": "workdesk", "subtype": "interrupted"}})
 }
 
 // fitMessage: сервер разрывает связь со всеми сеансами, если сообщение больше 1 МБ (например, результат чтения картинки),
@@ -251,20 +292,29 @@ func readLine(r *bufio.Reader, limit int) ([]byte, error) {
 
 // observe запоминает session_id для --resume.
 func (s *chatSession) observe(ev map[string]any) {
-	if id, ok := ev["session_id"].(string); ok && id != "" {
+	if id, _ := ev["session_id"].(string); safeResume(id) != "" {
 		s.mu.Lock()
 		s.sessionID = id
 		s.mu.Unlock()
 	}
 }
 
+// Interrupt останавливает текущий ответ и фоновые команды прежних. Не ждёт: вызывается из приёма команд сервера.
 func (s *chatSession) Interrupt() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.queue = nil
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.mu.Unlock()
+	for _, t := range s.left {
+		s.loops.Add(1)
+		go func() {
+			defer s.loops.Done()
+			t.stop(stopGrace)
+		}()
+	}
+	s.left = nil
 }
 
 // Close останавливает claude и ждет, пока он и его команды завершатся.
@@ -273,6 +323,8 @@ func (s *chatSession) Close() {
 	s.closed = true
 	s.mu.Unlock()
 	s.Interrupt()
+	s.loops.Wait()
+	s.Interrupt() // ответ мог закончиться сам в момент закрытия и оставить фоновую команду
 	s.loops.Wait()
 }
 
