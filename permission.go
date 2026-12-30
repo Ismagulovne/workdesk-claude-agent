@@ -78,7 +78,7 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 	question := map[string]any{"t": "ask", "sid": s.sid, "id": id, "tool_use_id": r.ID, "tool": r.Tool, "input": r.Input,
 		"reason": "Claude Code запросил действие, которое не разрешено в этом сеансе"}
 	if b, err := json.Marshal(question); err != nil || len(b) > maxMessage {
-		return deny("Действие слишком большое, чтобы показать его на телефоне целиком. Раздели его на части.")
+		return deny(msg("too_large"))
 	}
 	answer := make(chan bool, 1)
 	s.mu.Lock()
@@ -107,7 +107,7 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 		if ok {
 			return permDecision{Behavior: "allow", Input: r.Input} // выполняется ровно то, что показали
 		}
-		return deny("Пользователь запретил это действие. Предложи другой способ или остановись.")
+		return deny(msg("denied"))
 	case <-timer.C:
 		return expire("no_answer")
 	case <-ctx.Done():

@@ -13,6 +13,13 @@ var messages = map[string][3]string{ // ru, kk, en
 	"no_answer": {"Нет ответа с телефона. Действие не выполнено.",
 		"Телефоннан жауап жоқ. Әрекет орындалмады.",
 		"No answer from the phone. The action was not performed."},
+	// Отказы для Claude, видны и человеку в ленте чата (q-wd-frazy2, пункты 1-2)
+	"denied": {"Пользователь запретил это действие. Предложи другой способ или остановись.",
+		"Пайдаланушы бұл әрекетке тыйым салды. Басқа жол ұсын немесе тоқта.",
+		"The user denied this action. Suggest another way or stop."},
+	"too_large": {"Действие слишком большое, чтобы показать его на телефоне целиком. Раздели его на части.",
+		"Әрекет телефонда толық көрсету үшін тым үлкен. Оны бөліктерге бөл.",
+		"The action is too large to show on the phone in full. Split it into parts."},
 	"interrupted":    {"Сеанс прерван", "Сеанс үзілді", "Session interrupted"},
 	"session_closed": {"Сеанс закрыт", "Сеанс жабылды", "Session closed"},
 	"unclear":        {"Непонятный запрос разрешения", "Рұқсат сұрауы түсініксіз", "Unclear permission request"},
