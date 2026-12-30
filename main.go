@@ -23,7 +23,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-var version = "0.1.1"
+var version = "0.2.0"
 
 func usage() {
 	fmt.Fprint(os.Stderr, `WorkDesk+Claude агент `+version+`
