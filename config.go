@@ -54,7 +54,7 @@ func loadConfig() (*Config, error) {
 	}
 	if secrets != nil && c.Token != "" { // файл прежней версии: переносим токен из открытого вида
 		if err := saveConfig(c); err != nil {
-			log.Printf("токен остался в файле настроек: %v", err)
+			log.Printf("%s: %v", msg("token_left"), err)
 		}
 	}
 	return c, nil

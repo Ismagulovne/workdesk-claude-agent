@@ -36,16 +36,16 @@ func (k *keychain) run(stdin string, args ...string) (string, error) {
 // Save передает токен через stdin (`security -i`): в аргументах его увидел бы любой процесс в списке ps.
 func (k *keychain) Save(token string) error {
 	if len(token) > keychainMaxToken {
-		return errors.New("связка ключей: слишком длинный токен")
+		return errors.New(msg("keychain_long"))
 	}
 	_, err := k.run(fmt.Sprintf("add-generic-password -U -s %s -a %s -l \"WorkDesk+Claude\" -X %s\n",
 		k.service, keychainAccount, hex.EncodeToString([]byte(token))), "-i")
 	if err != nil {
-		return fmt.Errorf("связка ключей: %w", err)
+		return fmt.Errorf("%s: %w", msg("keychain"), err)
 	}
 	// security -i не сообщает об ошибке команды кодом завершения, поэтому сверяем запись
 	if got, err := k.Load(); err != nil || got != token {
-		return errors.New("связка ключей: токен не сохранен; если она закрыта, выполните security unlock-keychain и повторите вход")
+		return errors.New(msg("keychain_locked"))
 	}
 	return nil
 }
@@ -53,7 +53,7 @@ func (k *keychain) Save(token string) error {
 func (k *keychain) Load() (string, error) {
 	out, err := k.run("", "find-generic-password", "-s", k.service, "-a", keychainAccount, "-w")
 	if err != nil {
-		return "", fmt.Errorf("связка ключей: %w", err)
+		return "", fmt.Errorf("%s: %w", msg("keychain"), err)
 	}
 	return out, nil
 }
@@ -65,7 +65,7 @@ func (k *keychain) Delete() error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("связка ключей: %w", err)
+		return fmt.Errorf("%s: %w", msg("keychain"), err)
 	}
 	return nil
 }

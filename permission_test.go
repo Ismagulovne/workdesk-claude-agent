@@ -90,10 +90,16 @@ func TestAskDeniesWithoutAnswer(t *testing.T) {
 	t.Cleanup(func() { askTimeout = old })
 	askTimeout = 200 * time.Millisecond
 	sent, lastID, closed := 0, "", 0
+	var codes []string
 	s := newChatSession("s", ".", "", "", nil)
 	s.send = func(m map[string]any) {
 		if m["t"] == "ask_closed" {
 			closed++
+			code, _ := m["code"].(string)
+			if m["reason"] != msg(code) {
+				t.Errorf("ask_closed: код %q, текст %q", code, m["reason"])
+			}
+			codes = append(codes, code)
 			return
 		}
 		sent++
@@ -116,6 +122,9 @@ func TestAskDeniesWithoutAnswer(t *testing.T) {
 	time.AfterFunc(100*time.Millisecond, cancel)
 	if d := s.ask(ctx, req); d.Behavior != "deny" {
 		t.Fatalf("после прерывания: %+v", d)
+	}
+	if strings.Join(codes, ",") != "no_answer,no_answer,interrupted" {
+		t.Fatalf("коды причин для телефона: %v", codes)
 	}
 
 	sent = 0

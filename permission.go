@@ -72,7 +72,7 @@ func randomID() string {
 // ask показывает действие на телефоне и ждет ответа. Все, кроме явного «разрешить», — запрет.
 func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 	if r.Tool == "" || !json.Valid(r.Input) {
-		return deny("Непонятный запрос разрешения")
+		return deny(msg("unclear"))
 	}
 	id := randomID() // свой у каждого вопроса: опоздавший ответ не должен подойти к другому действию
 	question := map[string]any{"t": "ask", "sid": s.sid, "id": id, "tool_use_id": r.ID, "tool": r.Tool, "input": r.Input,
@@ -84,16 +84,18 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return deny("Сеанс закрыт")
+		return deny(msg("session_closed"))
 	}
 	s.asks[id] = answer
 	s.mu.Unlock()
 	// вопрос закрыт без ответа: телефон должен убрать его, нажатие уже ничего не изменит
-	expire := func(reason string) permDecision {
+	// code - для приложения (покажет причину на своём языке), reason - текст для прежних версий приложения
+	expire := func(code string) permDecision {
 		s.mu.Lock()
 		delete(s.asks, id)
 		s.mu.Unlock()
-		s.send(map[string]any{"t": "ask_closed", "sid": s.sid, "id": id, "reason": reason})
+		reason := msg(code)
+		s.send(map[string]any{"t": "ask_closed", "sid": s.sid, "id": id, "code": code, "reason": reason})
 		return deny(reason)
 	}
 
@@ -107,9 +109,9 @@ func (s *chatSession) ask(ctx context.Context, r permRequest) permDecision {
 		}
 		return deny("Пользователь запретил это действие. Предложи другой способ или остановись.")
 	case <-timer.C:
-		return expire("Нет ответа с телефона. Действие не выполнено.")
+		return expire("no_answer")
 	case <-ctx.Done():
-		return expire("Сеанс прерван")
+		return expire("interrupted")
 	}
 }
 
@@ -188,7 +190,7 @@ func (s *chatSession) servePermission(ctx context.Context, c net.Conn) {
 
 // askAgent — сторона MCP-сервера: любой сбой связи с агентом означает запрет.
 func askAgent(sock string, args json.RawMessage) permDecision {
-	fail := deny("Нет связи с агентом WorkDesk. Действие не выполнено.")
+	fail := deny(msg("no_agent"))
 	var r permRequest
 	if json.Unmarshal(args, &r) != nil {
 		return fail
