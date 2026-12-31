@@ -171,11 +171,11 @@ func runForever(ctx context.Context, cfg *Config) error {
 		start := time.Now()
 		err := runWatched(ctx, cfg)
 		if cfg.watch && ctx.Err() == nil && (cfg.changed() || errors.Is(err, errUnauthorized)) {
-			fresh, rerr := cfg.reload()
-			if rerr == nil && fresh.Token == "" {
+			fresh := newLogin(ctx, cfg, errors.Is(err, errUnauthorized))
+			if fresh != nil && fresh.Token == "" {
 				return errLoggedOut
 			}
-			if rerr == nil && (cfg.changed() || fresh.Token != cfg.Token) { // за это время вошли заново
+			if fresh != nil { // за это время вошли заново
 				cfg = fresh
 				continue
 			}
@@ -200,6 +200,28 @@ func runForever(ctx context.Context, cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// loginWait - сколько ждать новый вход после отказа: при повторном login сервер отзывает прежний токен раньше,
+// чем новый попадает в настройки.
+const loginWait = 15 * time.Second
+
+// newLogin возвращает настройки, если в них другой вход или выход (пустой Token), иначе nil. С wait ждет их появления.
+func newLogin(ctx context.Context, cfg *Config, wait bool) *Config {
+	deadline := time.Now().Add(loginWait)
+	for {
+		if fresh, err := cfg.reload(); err == nil && (fresh.Token == "" || fresh.Token != cfg.Token || cfg.changed()) {
+			return fresh
+		}
+		if !wait || time.Now().After(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(watchEvery):
+		}
+	}
 }
 
 // watchEvery - как часто работающий агент проверяет, не отвязали ли компьютер.

@@ -403,25 +403,61 @@ func TestLogoutAlwaysErasesToken(t *testing.T) {
 	}
 }
 
-// Вошли заново, пока агент работал: он переподключается с новым входом.
+// Вошли заново, пока агент работал: он переподключается с новым входом. Сервер при входе сначала отзывает прежний
+// токен (закрывает соединение и отвечает 401), новый попадает в настройки позже.
 func TestNewLoginReconnects(t *testing.T) {
-	srv, connected, _ := logoutServer(t)
-	agent := agentCmd(t, srv.URL)
-	if err := agent.Start(); err != nil {
-		t.Fatal(err)
+	for name, revokes := range map[string]bool{"прежний токен действует": false, "прежний токен отозван раньше": true} {
+		t.Run(name, func(t *testing.T) {
+			connected := make(chan string, 10)
+			revoke := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+				old := revoke
+				if token != "tok" {
+					old = nil
+				}
+				select {
+				case <-old:
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				default:
+				}
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				connected <- token
+				ctx := c.CloseRead(r.Context())
+				select {
+				case <-ctx.Done():
+				case <-old:
+					_ = c.Close(4401, "")
+				}
+			}))
+			defer srv.Close()
+			agent := agentCmd(t, srv.URL)
+			if err := agent.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = agent.Process.Kill(); _ = agent.Wait() }()
+			waitToken(t, connected, "tok")
+			if revokes {
+				close(revoke)
+				time.Sleep(3 * time.Second)
+			}
+			home := homeOf(agent)
+			b, _ := json.Marshal(Config{Server: srv.URL, Token: "tok2", Device: "1", Cwd: home})
+			for _, d := range []string{filepath.Join(home, "Library", "Application Support"), filepath.Join(home, ".config"), home} {
+				f := filepath.Join(d, "WorkDesk", "claude-agent.json")
+				if err := os.WriteFile(f+".new", b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(f+".new", f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitToken(t, connected, "tok2")
+		})
 	}
-	defer func() { _ = agent.Process.Kill(); _ = agent.Wait() }()
-	waitToken(t, connected, "tok")
-	home := homeOf(agent)
-	b, _ := json.Marshal(Config{Server: srv.URL, Token: "tok2", Device: "1", Cwd: home})
-	for _, d := range []string{filepath.Join(home, "Library", "Application Support"), filepath.Join(home, ".config"), home} {
-		f := filepath.Join(d, "WorkDesk", "claude-agent.json")
-		if err := os.WriteFile(f+".new", b, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(f+".new", f); err != nil {
-			t.Fatal(err)
-		}
-	}
-	waitToken(t, connected, "tok2")
 }
