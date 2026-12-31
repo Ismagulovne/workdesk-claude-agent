@@ -230,9 +230,18 @@ func TestAskSettings(t *testing.T) {
 				got = args[i+1]
 			}
 		}
-		var st struct{ Permissions struct{ Ask []string } }
+		var st struct {
+			Permissions struct {
+				Ask             []string
+				DisableAutoMode string
+			}
+			UseAutoModeDuringPlan *bool
+		}
 		if err := json.Unmarshal([]byte(got), &st); err != nil {
 			t.Fatalf("%s: %v", mode, err)
+		}
+		if st.Permissions.DisableAutoMode != "disable" || st.UseAutoModeDuringPlan == nil || *st.UseAutoModeDuringPlan {
+			t.Errorf("%s: %s", mode, got)
 		}
 		for _, want := range []string{"Bash(rm:*)", "Bash(rmdir:*)", "Bash(git:*)"} {
 			if !strings.Contains(strings.Join(st.Permissions.Ask, " "), want) {

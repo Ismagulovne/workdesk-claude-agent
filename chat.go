@@ -62,7 +62,8 @@ func (s *chatSession) args(self, sock string) []string {
 }
 
 // askSettings: удаление файлов и команды git подтверждает человек, в любом режиме сеанса.
-const askSettings = `{"permissions":{"ask":["Bash(rm:*)","Bash(rmdir:*)","Bash(git:*)","PowerShell(Remove-Item:*)","PowerShell(git:*)"]}}`
+// Автоматическая проверка Claude Code вместо человека не решает.
+const askSettings = `{"permissions":{"ask":["Bash(rm:*)","Bash(rmdir:*)","Bash(git:*)","PowerShell(Remove-Item:*)","PowerShell(git:*)"],"disableAutoMode":"disable"},"useAutoModeDuringPlan":false}`
 
 // gitEnv дополняет настройки git для команд Claude, не теряя заданных пользователем.
 func gitEnv(env []string) []string {
