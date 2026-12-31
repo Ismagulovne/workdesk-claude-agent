@@ -26,6 +26,14 @@ jobs:
       - name: Тесты
         run: go vet ./... && go test -v ./...
         shell: bash
+      # Свежая версия Claude Code: если она перестанет спрашивать перед git и удалением, это видно до выпуска
+      - name: Вопросы перед командами в настоящем Claude Code
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest
+          go test -v -run TestRealClaudeAsks .
+        shell: bash
+        env:
+          WORKDESK_TEST_CLAUDE: '1'
 
   build:
     needs: test
